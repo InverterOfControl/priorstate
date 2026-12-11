@@ -136,3 +136,75 @@ jobs:
           cp .env.example .env
           sed -i 's/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=ci-only-password/' .env
           docker compose build api worker
+
+  garage-smoke:
+    name: Garage bootstrap and S3 smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: deploy
+    env:
+      POSTGRES_PASSWORD: ci-unused
+      POSTGRES_APP_PASSWORD: ci-unused
+      STORAGE_BUCKET: priorstate-ci
+      STORAGE_ACCESS_KEY: GK00000000000000000000000c
+      STORAGE_SECRET_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
+      RENDER_VOLUME: priorstate-garage-smoke-render
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the three Garage image tags match
+        run: |
+          config=$(docker compose config --format json)
+          server_image=$(jq -er '.services.garage.image' <<< "$config")
+          init_image=$(jq -er '.services["garage-init"].image' <<< "$config")
+          cli_image=$(awk '$1 == "FROM" && tolower($3) == "as" && $4 == "garage" { print $2 }' Dockerfile.garage-init)
+          if [[ "$server_image" != dxflrs/garage:v?* ||
+                "$server_image" != "$cli_image" ||
+                "$init_image" != "priorstate-garage-init:${server_image#dxflrs/garage:}" ]]; then
+            printf 'Garage tags differ: server=%s cli=%s init=%s\n' "$server_image" "$cli_image" "$init_image" >&2
+            exit 1
+          fi
+
+      - name: Bootstrap fresh storage and round-trip an object over S3
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          AWS_MAX_ATTEMPTS: "2"
+        run: |
+          tmp=$(mktemp -d)
+          cat > "$tmp/compose.yml" <<'YAML'
+          services:
+            garage:
+              ports:
+                - "127.0.0.1:13900:3900"
+          YAML
+          stack=(docker compose --project-name priorstate-garage-smoke -f docker-compose.yml -f "$tmp/compose.yml")
+          cleanup() {
+            local status=$?
+            if [[ "$status" != 0 ]]; then
+              "${stack[@]}" logs --no-color garage || true
+            fi
+            "${stack[@]}" down --volumes --remove-orphans || true
+            rm -rf "$tmp"
+          }
+          trap cleanup EXIT
+
+          "${stack[@]}" build garage-init
+          "${stack[@]}" up -d garage
+          timeout 90s "${stack[@]}" run --rm --no-deps -T garage-init
+
+          export AWS_ACCESS_KEY_ID="$STORAGE_ACCESS_KEY"
+          export AWS_SECRET_ACCESS_KEY="$STORAGE_SECRET_KEY"
+          export AWS_CONFIG_FILE="$tmp/aws-config"
+          aws configure set default.s3.addressing_style path
+          s3=(aws --no-cli-pager --region garage --endpoint-url http://127.0.0.1:13900 --cli-connect-timeout 5 --cli-read-timeout 10 s3api)
+          printf 'PriorState Garage CI smoke test\n' > "$tmp/input"
+          "${s3[@]}" put-object --bucket "$STORAGE_BUCKET" --key smoke.txt --body "$tmp/input"
+
+          # A second init must succeed without deleting the first run's data.
+          timeout 90s "${stack[@]}" run --rm --no-deps -T garage-init
+          "${s3[@]}" get-object --bucket "$STORAGE_BUCKET" --key smoke.txt "$tmp/output"
+          cmp "$tmp/input" "$tmp/output"
