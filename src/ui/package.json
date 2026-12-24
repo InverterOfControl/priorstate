@@ -20,7 +20,7 @@
     "replaywebpage": "^2.5.6",
     "vue": "^3.5.47",
     "vue-i18n": "^11.4.17",
-    "vue-router": "^5.6.1"
+    "vue-router": "^5.7.6"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",
